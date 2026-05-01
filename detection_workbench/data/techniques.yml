@@ -1,0 +1,183 @@
+# Curated ATT&CK technique lookup table.
+# Covers techniques actively written in this portfolio.
+# Data sources follow ATT&CK v15 DS/component naming where possible.
+# log_sources reflect Zeek/Corelight + Windows/Sysmon + cloud provider specifics.
+
+T1071:
+  name: "Application Layer Protocol"
+  tactics: [command-and-control]
+  data_sources:
+    - "Network Traffic: Network Traffic Content"
+    - "Network Traffic: Network Traffic Flow"
+  log_sources:
+    zeek_conn:
+      fields: [id.orig_h, id.resp_h, id.resp_p, proto, duration, orig_bytes, resp_bytes, orig_pkts, resp_pkts]
+      notes: "Statistical beaconing analysis — CoV of inter-connection intervals, jitter, bytes-per-session."
+    zeek_http:
+      fields: [host, uri, user_agent, method, status_code]
+      notes: "HTTP C2 — UA anomalies, low-entropy URI patterns."
+  notes: "Parent technique. Prefer T1071.001/T1071.004 sub-techniques for more targeted rules."
+
+T1071.001:
+  name: "Application Layer Protocol: Web Protocols"
+  tactics: [command-and-control]
+  data_sources:
+    - "Network Traffic: Network Traffic Content"
+    - "Network Traffic: Network Traffic Flow"
+  log_sources:
+    zeek_ssl:
+      fields: [server_name, ja4, ja3, ja3s, cert_chain_fuids, validation_status, curve]
+      notes: "Primary for TLS C2. JA4 fingerprint is the pivot; cert anomalies (self-signed, short validity, unusual SAN) are secondary."
+    zeek_x509:
+      fields: [certificate.subject, certificate.issuer, certificate.not_valid_before, certificate.not_valid_after, san.dns]
+      notes: "Certificate metadata. Pivot from ssl.cert_chain_fuids → x509.id."
+    zeek_conn:
+      fields: [id.orig_h, id.resp_h, id.resp_p, duration, orig_bytes]
+      notes: "Session volume/duration for beaconing correlation."
+  notes: "JA4 requires Corelight or zeek-ja4 package. Without it, fall back to JA3 + cert analysis."
+
+T1071.004:
+  name: "Application Layer Protocol: DNS"
+  tactics: [command-and-control, exfiltration]
+  data_sources:
+    - "Network Traffic: Network Traffic Content"
+    - "Network Traffic: Network Traffic Flow"
+  log_sources:
+    zeek_dns:
+      fields: [query, qtype_name, qtype, answers, TTL, rejected, rcode_name, id.orig_h, id.resp_h]
+      notes: "Primary. Entropy on query labels, label count, answer-less queries (beaconing), high TTL variance."
+    windows_dns_debug:
+      fields: [QNAME, QTYPE, RCODE, ClientIP]
+      notes: "Requires DNS debug logging (Event 256/257) or ETW. Lower fidelity than Zeek."
+    sysmon_event_22:
+      fields: [QueryName, QueryResults, Image, ProcessId]
+      notes: "Process-level DNS. Catches LOLBin DNS abuse; misses direct socket calls."
+  coverage_gaps:
+    - "DNS-over-HTTPS bypasses all Zeek dns.log visibility."
+    - "Internal resolver logs required if split-horizon DNS in use."
+  notes: "Entropy threshold tuning is environment-specific. Start at 3.5 Shannon entropy per label, adjust from baseline."
+
+T1003.001:
+  name: "OS Credential Dumping: LSASS Memory"
+  tactics: [credential-access]
+  data_sources:
+    - "Process: OS API Execution"
+    - "Process: Process Access"
+  log_sources:
+    sysmon_event_10:
+      fields: [SourceImage, TargetImage, GrantedAccess, CallTrace]
+      notes: "Primary. TargetImage=lsass.exe + GrantedAccess matching PROCESS_VM_READ (0x10) or full-access masks. CallTrace for MiniDumpWriteDump."
+    windows_security_4656:
+      fields: [ObjectName, AccessMask, ProcessName, SubjectUserName]
+      notes: "Object access audit. Less reliable than Sysmon 10 — requires SACL on LSASS."
+  coverage_gaps:
+    - "Kernel-mode dumpers (PPLdump bypasses) don't generate Sysmon 10."
+    - "MDE DeviceEvents has NtReadVirtualMemory telemetry — better for PPL bypass detection."
+  notes: "GrantedAccess 0x1010 and 0x1410 are common Mimikatz/Rubeus masks. 0xffff = suspicious regardless of tooling."
+
+T1021.002:
+  name: "Remote Services: SMB/Windows Admin Shares"
+  tactics: [lateral-movement]
+  data_sources:
+    - "Network Traffic: Network Traffic Flow"
+    - "Network Share: Network Share Access"
+    - "Logon Session: Logon Session Creation"
+  log_sources:
+    zeek_smb_mapping:
+      fields: [path, share_type, native_file_system, id.orig_h, id.resp_h]
+      notes: "Primary for network-layer. Admin share access (C$, ADMIN$, IPC$). path field is the pivot."
+    zeek_smb_files:
+      fields: [action, path, name, size, id.orig_h]
+      notes: "File-level operations over SMB. Lateral tool staging shows up here."
+    windows_security_5140:
+      fields: [ShareName, ShareLocalPath, AccessMask, IpAddress, SubjectUserName]
+      notes: "Network share access. 5145 = share object access (file-level detail)."
+    windows_security_4624:
+      fields: [LogonType, AuthenticationPackageName, IpAddress, TargetUserName]
+      notes: "LogonType=3 (network) + NTLM + admin share = lateral movement pattern."
+  notes: "IPC$ access alone is noisy (standard enumeration). Score by: admin share + auth type + source IP rarity + time-of-day."
+
+T1528:
+  name: "Steal Application Access Token"
+  tactics: [credential-access]
+  data_sources:
+    - "Web Credential: Web Credential Usage"
+  log_sources:
+    azure_signin_logs:
+      fields: [userPrincipalName, appDisplayName, resourceDisplayName, tokenIssuedAt, ipAddress, deviceDetail, authenticationDetails, conditionalAccessStatus]
+      notes: "Primary. Filter on device code flow: authenticationProtocol=deviceCode or clientAppUsed=DeviceBrowserClientApp."
+    entra_audit_logs:
+      fields: [operationType, activityDisplayName, targetResources, initiatedBy]
+      notes: "Token grant events. App consent grants appear here."
+  notes: "Device code phishing: look for deviceCode auth + non-compliant device + geolocation mismatch between device registration and token use."
+
+T1546.003:
+  name: "Event Triggered Execution: Windows Management Instrumentation Event Subscription"
+  tactics: [persistence, privilege-escalation]
+  data_sources:
+    - "WMI: WMI Creation"
+    - "Process: Process Creation"
+    - "Command: Command Execution"
+  log_sources:
+    sysmon_event_19:
+      fields: [Name, EventNamespace, Query]
+      notes: "WMI EventFilter creation."
+    sysmon_event_20:
+      fields: [Name, Type, Destination]
+      notes: "WMI EventConsumer creation."
+    sysmon_event_21:
+      fields: [Consumer, Filter]
+      notes: "FilterToConsumerBinding — the subscription is live when this fires."
+    windows_security_4688:
+      fields: [NewProcessName, CommandLine, ParentProcessName]
+      notes: "WMI consumer execution: WmiPrvSE.exe spawning child processes."
+  coverage_gaps:
+    - "Sysmon events 19-21 require Sysmon ≥ v7. Not available in default Windows event logging."
+    - "Fileless CommandLineEventConsumer payloads won't show on disk — process tree is the only pivot."
+  notes: "Key correlation: Sysmon 21 (binding created) → WmiPrvSE.exe child process within detection window."
+
+T1558.003:
+  name: "Steal or Forge Kerberos Tickets: Kerberoasting"
+  tactics: [credential-access]
+  data_sources:
+    - "Active Directory: Active Directory Credential Request"
+  log_sources:
+    windows_security_4769:
+      fields: [ServiceName, TicketEncryptionType, ClientAddress, TargetUserName]
+      notes: "Primary. RC4 downgrade: TicketEncryptionType=0x17. Filter on ServiceName not ending in $ (computer accounts)."
+    zeek_kerberos:
+      fields: [request_type, client, service, cipher, success, error_msg]
+      notes: "Network-layer complement. cipher=rc4-hmac on TGS-REQ is the signal. Works without Windows audit policy."
+  coverage_gaps:
+    - "AES-only environments: attackers must request RC4 explicitly, making it noisy for them — but you still need TicketEncryptionType≠0x17 as your baseline."
+    - "AS-REP roasting (T1558.004) targets accounts without pre-auth — different event ID (4768 with PA-DATA absent)."
+  notes: "Volume spike + RC4 + non-computer service accounts = high confidence. Single TGS request for a sensitive SPN is lower confidence but worth alerting."
+
+T1078.004:
+  name: "Valid Accounts: Cloud Accounts"
+  tactics: [initial-access, persistence, privilege-escalation, defense-evasion]
+  data_sources:
+    - "User Account: User Account Authentication"
+    - "Logon Session: Logon Session Creation"
+  log_sources:
+    aws_cloudtrail:
+      fields: [eventName, userIdentity.type, userIdentity.arn, sourceIPAddress, userAgent, errorCode, requestParameters]
+      notes: "Primary. AttachUserPolicy / AttachRolePolicy / PutUserPolicy = privilege escalation. errorCode=AccessDenied bursts = enumeration."
+    aws_iam_policy_events:
+      fields: [eventSource, eventName, requestParameters.policyArn, requestParameters.userName]
+      notes: "Subset of CloudTrail. Focus: CreatePolicy + Attach* in same session."
+  notes: "iam:PassRole + iam:CreateInstanceProfile + ec2:RunInstances is a common privilege escalation chain. Flag the combination, not individual calls."
+
+T1098.001:
+  name: "Account Manipulation: Additional Cloud Credentials"
+  tactics: [persistence]
+  data_sources:
+    - "User Account: User Account Modification"
+  log_sources:
+    entra_audit_logs:
+      fields: [operationType, activityDisplayName, targetResources, initiatedBy, additionalDetails]
+      notes: "Primary. operationType=Add + activityDisplayName contains 'certificate' or 'credential' on a service principal."
+    azure_signin_logs:
+      fields: [appId, servicePrincipalId, tokenIssuedAt, ipAddress, resourceDisplayName]
+      notes: "Subsequent auth using added credential — pivot from audit log to signin log on appId."
+  notes: "Automated SP credential rotation is legitimate noise. Key signals: initiatedBy is a user (not the service itself), credential type is certificate (not password), outside business hours."

@@ -357,5 +357,35 @@ def cmd_show(slug: str) -> None:
         click.echo(f"\n  notes:\n{_indent(d.notes)}")
 
 
+# ---------------------------------------------------------------------------
+# workbench lookup
+# ---------------------------------------------------------------------------
+
+@cli.command("lookup")
+@click.argument("technique_id", required=False)
+@click.option("--list", "-l", "list_all_flag", is_flag=True, default=False,
+              help="List all known techniques")
+def cmd_lookup(technique_id: Optional[str], list_all_flag: bool) -> None:
+    """Look up ATT&CK technique data sources and log fields."""
+    from .lookup import get_technique, list_techniques, format_technique
+
+    if list_all_flag:
+        for tid, name, tactics in list_techniques():
+            click.echo(f"  {tid:<15} {name}  [{', '.join(tactics)}]")
+        return
+
+    if not technique_id:
+        click.echo("error: provide a technique ID or --list", err=True)
+        sys.exit(1)
+
+    entry = get_technique(technique_id)
+    if not entry:
+        click.echo(f"error: '{technique_id}' not in lookup table", err=True)
+        click.echo("  run 'workbench lookup --list' to see known techniques", err=True)
+        sys.exit(1)
+
+    click.echo(format_technique(technique_id.upper(), entry))
+
+
 def _indent(text: str, prefix: str = "    ") -> str:
     return "\n".join(prefix + line for line in text.splitlines())
